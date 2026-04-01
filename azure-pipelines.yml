@@ -1,0 +1,211 @@
+"""Azure DevOps Pipeline for API Automation Tests"""
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - '*'
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+schedules:
+  - cron: "0 2 * * *"
+    displayName: Daily Test Run
+    branches:
+      include:
+        - main
+    always: true
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+strategy:
+  matrix:
+    Python39:
+      PYTHON_VERSION: '3.9'
+    Python310:
+      PYTHON_VERSION: '3.10'
+    Python311:
+      PYTHON_VERSION: '3.11'
+
+variables:
+  pip.feedUrl: 'https://pypi.org/simple'
+  dockerRepository: 'apiautomation'
+  imageTag: '$(Build.BuildId)'
+
+stages:
+  - stage: Build
+    displayName: 'Build and Test'
+    jobs:
+      - job: SetupAndLint
+        displayName: 'Setup Environment and Lint'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '$(PYTHON_VERSION)'
+            displayName: 'Use Python $(PYTHON_VERSION)'
+          
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt
+              pip install flake8
+            displayName: 'Install Dependencies'
+          
+          - script: |
+              flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+              flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+            displayName: 'Run Lint Checks'
+      
+      - job: UnitTests
+        displayName: 'Run Unit Tests'
+        dependsOn: SetupAndLint
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '$(PYTHON_VERSION)'
+          
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt
+            displayName: 'Install Dependencies'
+          
+          - script: |
+              pytest tests/ -v --cov=core --cov=config --cov=utils --cov-report=xml --cov-report=html --junit-xml=test-results.xml -m unit
+            displayName: 'Run Unit Tests'
+          
+          - task: PublishCodeCoverageResults@1
+            inputs:
+              codeCoverageTool: Cobertura
+              summaryFileLocation: '$(System.DefaultWorkingDirectory)/**/coverage.xml'
+              reportDirectory: '$(System.DefaultWorkingDirectory)/**/htmlcov'
+          
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFiles: '**/test-results.xml'
+              testResultsFormat: 'JUnit'
+              testRunTitle: 'Python $(PYTHON_VERSION) Unit Tests'
+      
+      - job: APITests
+        displayName: 'Run API Tests'
+        dependsOn: SetupAndLint
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '$(PYTHON_VERSION)'
+          
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt
+            displayName: 'Install Dependencies'
+          
+          - script: |
+              cp .env.example .env
+            displayName: 'Setup Environment'
+          
+          - script: |
+              pytest tests/api/ -v -m smoke --timeout=30 --junit-xml=test-api-smoke.xml
+            displayName: 'Run API Smoke Tests'
+            continueOnError: true
+          
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFiles: '**/test-api-smoke.xml'
+              testResultsFormat: 'JUnit'
+              testRunTitle: 'API Tests'
+      
+      - job: MicroservicesTests
+        displayName: 'Run Microservices Tests'
+        dependsOn: SetupAndLint
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '$(PYTHON_VERSION)'
+          
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt
+            displayName: 'Install Dependencies'
+          
+          - script: |
+              cp .env.example .env
+            displayName: 'Setup Environment'
+          
+          - script: |
+              pytest tests/microservices/ -v --timeout=30 --junit-xml=test-microservices.xml
+            displayName: 'Run Microservices Tests'
+            continueOnError: true
+          
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFiles: '**/test-microservices.xml'
+              testResultsFormat: 'JUnit'
+              testRunTitle: 'Microservices Tests'
+      
+      - job: SecurityScan
+        displayName: 'Security Scanning'
+        dependsOn: SetupAndLint
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.11'
+          
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt
+              pip install bandit safety
+            displayName: 'Install Tools'
+          
+          - script: |
+              bandit -r core utils config tests -f json -o bandit-report.json || true
+              safety check --json > safety-report.json || true
+            displayName: 'Run Security Scans'
+          
+          - task: PublishBuildArtifacts@1
+            inputs:
+              pathToPublish: 'bandit-report.json'
+              artifactName: 'SecurityReports'
+            condition: always()
+
+  - stage: Package
+    displayName: 'Package and Deploy'
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: BuildDockerImage
+        displayName: 'Build Docker Image'
+        steps:
+          - task: Docker@2
+            inputs:
+              command: 'build'
+              Dockerfile: 'Dockerfile'
+              tags: |
+                $(dockerRepository):$(imageTag)
+                $(dockerRepository):latest
+              arguments: '--build-arg PYTHON_VERSION=3.11'
+            displayName: 'Build Docker Image'
+          
+          - task: CopyFiles@2
+            inputs:
+              contents: 'Dockerfile'
+              targetFolder: '$(Build.ArtifactStagingDirectory)'
+          
+          - task: PublishBuildArtifacts@1
+            inputs:
+              pathToPublish: '$(Build.ArtifactStagingDirectory)'
+              artifactName: 'docker-artifacts'
+      
+      - job: PublishReports
+        displayName: 'Publish Test Reports'
+        steps:
+          - task: PublishBuildArtifacts@1
+            inputs:
+              pathToPublish: '$(System.DefaultWorkingDirectory)'
+              artifactName: 'test-results-$(Agent.OS)-$(PYTHON_VERSION)'
+            condition: always()
